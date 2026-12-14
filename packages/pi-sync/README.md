@@ -214,6 +214,37 @@ In **/sync → Settings**, set **Max file size** or **Max directory size** for t
 
 If blocked, inspect `/sync diff`, narrow the selection with [path exclusions](#legacy-path-rules), then review a Push or Pull from the side that has the version you want. See [Transfer size limits](./skills/configure-pi-sync/references/configuration.md#transfer-size-limits) for the manual settings fields, an example, and recovery guidance.
 
+### Client-side encryption
+
+R2, S3-compatible, and WebDAV setups can encrypt snapshots on this device before upload, so the storage provider only holds ciphertext. Encryption is off by default and is not available for Git storage.
+
+**1. Create a key.** Generate 256 random bits **outside the Pi agent directory**, readable only by your user:
+
+```bash
+mkdir -p ~/.config/pi-sync && chmod 700 ~/.config/pi-sync
+(umask 077 && openssl rand -base64 32 > ~/.config/pi-sync/home.key)
+```
+
+**2. Reference it.** Close other Pi processes. In `pi-sync.json`, set `"version": 10` and add an `encryption` field to the setup object, next to `storage` and `sync`:
+
+```json
+{ "encryption": { "keyFile": "~/.config/pi-sync/home.key" } }
+```
+
+**3. Start at an empty location.** Point the setup at a new `storage.path` or bucket and push. An existing unencrypted location is refused rather than upgraded in place; delete the old plaintext objects with your provider once the encrypted location is in use.
+
+Copy the key file to each device through a channel you trust, such as a password manager. Settings store only the path. Pi Sync refuses a key file that is inside the agent directory, is readable by other users, or does not hold exactly 32 bytes as base64 or hex. **A lost key cannot be recovered and makes the remote snapshots unreadable.** Back it up separately from the synchronized storage.
+
+What is protected:
+
+- Snapshot content, including file names and sizes inside the snapshot, is encrypted with AES-256-GCM. Each snapshot uses a fresh random salt and nonce and a key derived from yours with HKDF-SHA256.
+- The snapshot id and storage namespace are authenticated with the ciphertext, so one snapshot cannot be substituted for another.
+- `latest.json` and `history.json` stay readable but every entry carries an HMAC-SHA256 seal. Their snapshot ids, timestamps, machine name, session flag, and selected-path list are visible to the storage provider; changing any of them is detected.
+- Modified data, a wrong key, unencrypted data in an encrypted setup, and encrypted data in a setup without a key all stop the transfer before local files change.
+- [Secret scanning](#-security-and-privacy) still runs on the plaintext before encryption.
+
+What is not protected: the total snapshot size, the metadata listed above, and rollback to an older authentic snapshot by someone who can write to the storage. Local backups, journals, and merge baselines under the agent directory remain unencrypted. Settings version 10 cannot be downgraded, and older Pi Sync clients refuse it instead of publishing plaintext.
+
 ### Scan limits
 
 If the agent-directory scan exceeds 64 MiB, open **Settings → Agent directory scope** to exclude large files or folders you do not need to sync. Reopen the transfer review.
@@ -323,6 +354,8 @@ Preserve both roots before manual recovery; with every Pi process closed and no 
 Agent-directory sync excludes Pi login credentials, project trust, and Pi Sync state. It can still include private files that secret scanning cannot identify. Adding `sessions` can upload prompts, tool output, paths, images, and secrets. Review the content and use a trusted destination.
 
 Enable **Settings → Skip secret scan** only after reviewing the destination and selected content because it disables push scanning for **every setup**. See [Secret scanning](./skills/configure-pi-sync/references/configuration.md#secret-scanning).
+
+Optional [client-side encryption](#client-side-encryption) for R2, S3-compatible, and WebDAV storage uses AES-256-GCM with a key file kept outside synchronized content. The secret scan runs before encryption.
 
 Cancellation is not an undo operation. If publication or apply may already have started, check the outcome and preserve any recovery evidence before retrying.
 

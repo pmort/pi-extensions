@@ -20,6 +20,7 @@ import type {
   OnSwitchAction,
   PiSyncSettingsV3,
   StorageConnectionSettings,
+  SyncSetupEncryptionSettings,
   SyncSetupSettings,
 } from "./settings-types.js";
 
@@ -43,10 +44,11 @@ export function validateSettingsDocument(value: Record<string, unknown>): PiSync
     version !== 6 &&
     version !== 7 &&
     version !== 8 &&
-    version !== 9
+    version !== 9 &&
+    version !== 10
   ) {
     throw new Error(
-      `Unsupported pi-sync settings: version 3 through 9 is required. Keep the existing ${CONFIG_FILE_NAME} for recovery and use a compatible Pi Sync client and daemon; do not downgrade settings. Pi Sync will not migrate or overwrite unsupported settings.`,
+      `Unsupported pi-sync settings: version 3 through 10 is required. Keep the existing ${CONFIG_FILE_NAME} for recovery and use a compatible Pi Sync client and daemon; do not downgrade settings. Pi Sync will not migrate or overwrite unsupported settings.`,
     );
   }
   rejectLegacyFields(
@@ -220,6 +222,17 @@ function validateSyncSetup(
       mixedSetupError("WebDAV", name);
     }
   }
+  if (Object.hasOwn(value, "encryption")) {
+    if (version < 10)
+      throw new Error(
+        "encryption requires explicit settings version 10; older clients must refuse encrypted storage instead of publishing plaintext.",
+      );
+    if (type === "git")
+      throw new Error(
+        `Invalid pi-sync settings: sync setup “${name}” uses Git storage, which does not support client-side encryption. Use R2, S3-compatible, or WebDAV storage.`,
+      );
+    normalizeSetupEncryption(value.encryption, `sync setup “${name}”`);
+  }
   const localFields = normalizeLocalFields(sync.localFields);
   if (Object.hasOwn(sync, "scope")) {
     if (sync.scope !== "agent-directory") throw new Error("Invalid pi-sync settings: unsupported sync.scope.");
@@ -271,6 +284,24 @@ function validateSyncSetup(
   if (typeof sync.automatic !== "boolean") {
     throw new Error(`Invalid pi-sync settings: sync setup “${name}” sync.automatic must be boolean.`);
   }
+}
+
+/** Syntax-only check; the key file is opened and vetted when a transfer needs it. */
+export function normalizeSetupEncryption(value: unknown, context: string): SyncSetupEncryptionSettings {
+  const encryption = requireRecord(value, `encryption for ${context}`);
+  const unknownKey = Object.keys(encryption).find((key) => key !== "keyFile");
+  if (unknownKey !== undefined)
+    throw new Error(`Invalid pi-sync settings: ${context} encryption has unsupported field “${unknownKey}”.`);
+  const keyFile = encryption.keyFile;
+  if (typeof keyFile !== "string" || !keyFile.trim() || hasControlCharacter(keyFile))
+    throw new Error(`Invalid pi-sync settings: ${context} encryption.keyFile must be a file path.`);
+  const trimmed = keyFile.trim();
+  const absolute = trimmed.startsWith("/") || /^[A-Za-z]:[\\/]/u.test(trimmed) || trimmed.startsWith("\\\\");
+  if (!absolute && !(trimmed.startsWith("~/") && trimmed.length > 2))
+    throw new Error(
+      `Invalid pi-sync settings: ${context} encryption.keyFile must be an absolute path or start with ~/.`,
+    );
+  return { keyFile: trimmed };
 }
 
 function mixedSetupError(type: string, name: string): never {

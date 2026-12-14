@@ -372,6 +372,11 @@ async function replaceLocalConfigDocumentUnlocked(
       "Pi Sync settings version 9 cannot be downgraded; keep version 9 even when transfer limits are Off.",
     );
   }
+  if (document.parsed.version === 10 && (typeof value.version !== "number" || value.version < 10)) {
+    throw new Error(
+      "Pi Sync settings version 10 cannot be downgraded; older clients would publish plaintext to encrypted storage.",
+    );
+  }
   const nextBytes = serializedConfig(value);
   const canonicalPath = localConfigPath();
   if (document.path !== canonicalPath) {

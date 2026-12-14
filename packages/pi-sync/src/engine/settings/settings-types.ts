@@ -97,14 +97,20 @@ export type SyncPolicySettings = CommonSyncPolicySettings &
     | { scope: "agent-directory"; include?: never; reinclude?: string[]; sessions?: boolean }
   );
 
+/** Client-side encryption. The key itself is never stored in settings, only the path of a local key file. */
+export interface SyncSetupEncryptionSettings {
+  keyFile: string;
+}
+
 export interface SyncSetupSettings {
   storage: SyncSetupStorageSettings;
   sync: SyncPolicySettings;
+  encryption?: SyncSetupEncryptionSettings;
   [key: string]: unknown;
 }
 
 export interface PiSyncSettingsV3 {
-  version: 3 | 4 | 5 | 6 | 7 | 8 | 9;
+  version: 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10;
   activeSyncSetup?: string;
   onSwitch: OnSwitchAction;
   skipSecretScan?: boolean;
@@ -138,6 +144,7 @@ export interface SyncConfig<Backend extends ResolvedSyncBackend = ResolvedS3Back
   skipSecretScan: boolean;
   showStatus: boolean;
   debug?: boolean;
+  encryption?: SyncSetupEncryptionSettings;
   backend: Backend;
 }
 

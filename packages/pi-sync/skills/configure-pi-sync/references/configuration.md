@@ -42,7 +42,7 @@ Global settings apply to all setups on this device; they are not remote policy.
 
 | Scope | Fields | Required values and defaults |
 | --- | --- | --- |
-| Document | `version`, `onSwitch`, `storageConnections`, `syncSetups` | All are required in a manually written document; versions 3 through 9 are supported. |
+| Document | `version`, `onSwitch`, `storageConnections`, `syncSetups` | All are required in a manually written document; versions 3 through 10 are supported. |
 | Current setup | `activeSyncSetup` | Required when setups exist; absent when the setup catalog is empty. |
 | Global preferences | `skipSecretScan`, `showStatus`, `debug` | Optional booleans; defaults are false, true, and false. |
 | Setup selection | `sync.scope`, `sync.include`, `sync.automatic` | Legacy directory scope requires version 7 or later and omits `include`; selected-path setups require `include`. Both require explicit `automatic`. |
@@ -290,6 +290,26 @@ The global `skipSecretScan` setting accepts a boolean and defaults to `false`, i
 Set it through **/sync → Settings → Skip secret scan**; changes are saved immediately and apply to subsequent pushes for every sync setup, including automatic pushes.
 When `true`, pushes skip the local secret scan; other safety checks and confirmations remain unchanged.
 Enable it only after reviewing the destination and selected content because files containing secrets can be uploaded.
+
+### Client-side encryption
+
+A sync setup object on R2, S3-compatible, or WebDAV storage may include `encryption.keyFile` next to `storage` and `sync`, as in this setup value. It requires document `version` 10 and is rejected for Git storage. There is no **/sync → Settings** row; it is a manual edit made with every Pi process closed.
+
+```json
+{
+  "storage": { "connection": "r2", "bucket": "pi-sync", "path": "pi-sync/home-encrypted" },
+  "sync": { "include": ["settings.json", "skills"], "automatic": false },
+  "encryption": { "keyFile": "~/.config/pi-sync/home.key" }
+}
+```
+
+- `keyFile` must be an absolute path or start with `~/`. `encryption` accepts no other field; the key itself is never written to settings.
+- The file must hold exactly 32 random bytes encoded as base64, base64url, or 64 hex characters. On POSIX it must not be readable by group or others (`chmod 600`).
+- The file must resolve outside the Pi agent directory, including through symlinks. Pi Sync reads it when a transfer or check starts; a missing or rejected key stops the operation before any request.
+- An encrypted setup refuses unencrypted remote data, and a setup without `encryption` refuses encrypted remote data. To start encrypting, use an empty storage location. Do not remove `encryption` or lower `version` to get past an error.
+- Snapshots are AES-256-GCM envelopes. `latest.json` and `history.json` remain readable and carry an authentication seal; their ids, timestamps, machine name, and selected-path list are not confidential.
+- Errors that name a different key id mean the device has another key than the one that published. Errors that mention failed authentication mean the remote data changed or is damaged; do not retry with `--force`.
+- Never ask the user to paste the key, and do not read, print, copy, or generate the key file on their behalf. Point them to the README's key creation steps.
 
 ### Diagnostics
 

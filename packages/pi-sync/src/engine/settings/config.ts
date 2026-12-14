@@ -27,6 +27,7 @@ import {
   isCloudflareR2Endpoint,
   normalizeS3Bucket,
   normalizeS3Endpoint,
+  normalizeSetupEncryption,
   normalizeStoragePath,
   optionalString,
   ownObject,
@@ -164,6 +165,7 @@ export function syncConfigReviewIdentity(config: AnySyncConfig) {
     config.mergeContent ?? false,
     config.partialSync ?? false,
     ...(config.continuous ? ["continuous"] : []),
+    ...(config.encryption ? ["encryption", config.encryption.keyFile] : []),
     ...(directoryPolicy !== undefined
       ? [directoryPolicy]
       : config.exclude === undefined
@@ -238,6 +240,9 @@ function resolveSyncConfig(
     onSwitch,
     skipSecretScan,
     showStatus,
+    ...(setup.encryption === undefined
+      ? {}
+      : { encryption: normalizeSetupEncryption(setup.encryption, `sync setup “${setupName}”`) }),
   };
   if (connection.type === "git") {
     return {
