@@ -57,6 +57,14 @@ export interface ResolvedGitBackend {
 
 export type ResolvedSyncBackend = ResolvedS3Backend | ResolvedWebDavBackend | ResolvedGitBackend;
 
+/** Seal written by client-side encryption; authenticates every other pointer field. */
+export interface PointerEncryption {
+  version: 1;
+  algorithm: "AES-256-GCM";
+  keyId: string;
+  mac: string;
+}
+
 export interface LatestPointer {
   version: number;
   profile: string;
@@ -66,6 +74,7 @@ export interface LatestPointer {
   machine: string;
   syncSessions?: boolean;
   selection?: SnapshotSelection;
+  encryption?: PointerEncryption;
 }
 
 export interface RemoteObject<T> {

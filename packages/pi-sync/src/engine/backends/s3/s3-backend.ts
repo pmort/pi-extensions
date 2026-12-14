@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { SnapshotEncryptionProvider } from "../../crypto/snapshot-encryption.js";
 import { encodeKey, posixJoin } from "../../paths.js";
 import { sessionTokenWarnings } from "../../settings/config.js";
 import { decodeSnapshot } from "../../snapshot/snapshot-codec.js";
@@ -10,6 +11,7 @@ import { syncErrorGuidance } from "../../sync/sync-error-guidance.js";
 import { portableSnapshotSelection } from "../../sync/sync-policy.js";
 import type { LatestPointer, RemoteObject, ResolvedS3Backend } from "../backend-types.js";
 import { capturePublicationImage, encodeForPublication } from "../publication-encoding.js";
+import { SnapshotEnvelope } from "../snapshot-envelope.js";
 import { createLatestPointer, remoteHistoryEntry } from "../snapshot-pointer.js";
 import {
   type BackendDiagnostic,
@@ -35,12 +37,15 @@ export class S3SyncBackend implements SyncBackend {
   readonly capability = "conditional-required" as const;
   private readonly checksums = new Map<string, string>();
   private recoveryHead?: { current: string; legacy: string };
+  private readonly envelope: SnapshotEnvelope;
 
   constructor(
     private readonly config: ResolvedS3Backend,
     private readonly postCommitTimeoutMs = POST_COMMIT_TIMEOUT_MS,
+    encryption?: SnapshotEncryptionProvider,
   ) {
     assertSafeDestination(config);
+    this.envelope = new SnapshotEnvelope(encryption);
     this.identity = s3BackendIdentity(config);
     this.destination = s3Destination(config);
   }
@@ -61,6 +66,7 @@ export class S3SyncBackend implements SyncBackend {
 
   async readHead(signal?: AbortSignal): Promise<RemoteHead | undefined> {
     this.recoveryHead = undefined;
+    await this.envelope.load();
     const object = await new S3Client(this.config, signal).getJson<LatestPointer>(latestKey(this.config));
     throwIfAborted(signal);
     if (object.missing) return undefined;
@@ -68,6 +74,7 @@ export class S3SyncBackend implements SyncBackend {
       object.value,
       "Remote latest pointer is malformed.",
       this.config.destination.namespace,
+      this.envelope,
     );
     this.registerChecksum(pointer.snapshot, pointer.sha256);
     const head = remoteHead(pointer, this.identity, object.etag);
@@ -81,14 +88,23 @@ export class S3SyncBackend implements SyncBackend {
   }
 
   async readSnapshot(reference: string, signal?: AbortSignal, maxBytes?: number): Promise<Snapshot> {
+    await this.envelope.load();
     const expectedChecksum = this.checksums.get(reference) ?? (await this.resolveChecksum(reference, signal));
-    const object = await new S3Client(this.config, signal).getBuffer(snapshotKey(this.config, reference), maxBytes);
+    const object = await new S3Client(this.config, signal).getBuffer(
+      snapshotKey(this.config, reference),
+      this.envelope.downloadLimit(maxBytes),
+    );
     throwIfAborted(signal);
     if (!object.value) throw new Error(`Snapshot not found: ${reference}`);
     if (expectedChecksum && sha256(object.value) !== expectedChecksum) {
       throw new Error("Remote snapshot checksum mismatch.");
     }
-    const snapshot = await decodeSnapshot(object.value, { signal, maxOutputLength: maxBytes });
+    // Authenticate and decrypt before any parsing; the id and namespace are bound as associated data.
+    const encoded = this.envelope.open(object.value, {
+      namespace: this.config.destination.namespace,
+      snapshotId: reference,
+    });
+    const snapshot = await decodeSnapshot(encoded, { signal, maxOutputLength: maxBytes });
     if (snapshot.id !== reference || snapshot.profile !== this.config.destination.namespace) {
       throw new Error("Remote snapshot identity mismatch.");
     }
@@ -102,6 +118,7 @@ export class S3SyncBackend implements SyncBackend {
     options: PublishSnapshotOptions = {},
   ): Promise<PublishSnapshotResult> {
     throwIfAborted(options.signal);
+    await this.envelope.load();
     const image = capturePublicationImage(snapshot);
     assertSnapshotIdentity(image, this.config.destination.namespace);
     if (options.validatePublication) await options.validatePublication();
@@ -109,26 +126,38 @@ export class S3SyncBackend implements SyncBackend {
     const encoded = await encodeForPublication(image, () => verifyS3Conditions(this.config, options.signal));
     throwIfAborted(options.signal);
     const stagedKey = snapshotKey(this.config, image.id);
-    const pointer = pointerFor(this.config, image, sha256(encoded));
+    const context = { namespace: this.config.destination.namespace, snapshotId: image.id };
+    let stored = this.envelope.seal(encoded, context);
     const cancellableClient = new S3Client(this.config, options.signal);
     if (options.validatePublication) await options.validatePublication();
     throwIfAborted(options.signal);
     try {
-      await cancellableClient.putBuffer(stagedKey, encoded, "application/gzip", {
+      await cancellableClient.putBuffer(stagedKey, stored, this.envelope.contentType, {
         ifAbsent: true,
       });
     } catch (error) {
       if (!(error instanceof S3ObjectAlreadyExistsError)) throw error;
       const existing = await cancellableClient.getBuffer(stagedKey);
-      if (!existing.value || sha256(existing.value) !== pointer.sha256) {
+      if (
+        !existing.value ||
+        (sha256(existing.value) !== sha256(stored) && !this.envelope.holds(existing.value, encoded, context))
+      ) {
         throw new SyncBackendConflictError(`Immutable snapshot id already exists with different content: ${image.id}`);
       }
+      // A retried encrypted publication has a fresh nonce; reference the object that is actually stored.
+      stored = existing.value;
     }
+    const pointer = this.envelope.sealPointer(pointerFor(this.config, image, sha256(stored)));
     const currentObject = await cancellableClient.getJson<LatestPointer>(latestKey(this.config));
     throwIfAborted(options.signal);
     const currentPointer = currentObject.missing
       ? undefined
-      : requirePointer(currentObject.value, "Remote latest pointer is malformed.", this.config.destination.namespace);
+      : requirePointer(
+          currentObject.value,
+          "Remote latest pointer is malformed.",
+          this.config.destination.namespace,
+          this.envelope,
+        );
     if (currentPointer) this.registerChecksum(currentPointer.snapshot, currentPointer.sha256);
     const current = currentPointer && remoteHead(currentPointer, this.identity, currentObject.etag);
     if (!matchesExpected(current, expected)) {
@@ -186,6 +215,7 @@ export class S3SyncBackend implements SyncBackend {
         verifiedObject.value,
         "Remote latest pointer is malformed after publication.",
         this.config.destination.namespace,
+        this.envelope,
       );
     } catch (error) {
       throw new SyncBackendPublicationOutcomeUnknownError(
@@ -210,13 +240,14 @@ export class S3SyncBackend implements SyncBackend {
   }
 
   async listHistory(signal?: AbortSignal): Promise<RemoteHistoryEntry[]> {
+    await this.envelope.load();
     const object = await new S3Client(this.config, signal).getJson<{
       version: number;
       snapshots: LatestPointer[];
     }>(historyKey(this.config));
     throwIfAborted(signal);
     if (object.missing) return [];
-    const pointers = requireHistory(object.value, this.config.destination.namespace);
+    const pointers = requireHistory(object.value, this.config.destination.namespace, this.envelope);
     for (const pointer of pointers) {
       const known = this.checksums.get(pointer.snapshot);
       if (known && known !== pointer.sha256) {
@@ -229,6 +260,7 @@ export class S3SyncBackend implements SyncBackend {
 
   async diagnose(signal?: AbortSignal): Promise<BackendDiagnostic[]> {
     throwIfAborted(signal);
+    await this.envelope.load();
     const diagnostics: BackendDiagnostic[] = [
       {
         key: "s3-config",
@@ -268,6 +300,7 @@ export class S3SyncBackend implements SyncBackend {
         message: syncErrorGuidance(deadline.aborted ? new Error("S3 diagnostic request timed out.") : error),
       });
     }
+    diagnostics.push(...this.envelope.diagnostics());
     return diagnostics;
   }
 
@@ -298,7 +331,9 @@ export class S3SyncBackend implements SyncBackend {
 
   private async updateHistory(client: S3Client, pointer: LatestPointer, keepRecent = false) {
     const object = await client.getJson<{ version: number; snapshots: LatestPointer[] }>(historyKey(this.config));
-    const snapshots = object.missing ? [] : requireHistory(object.value, this.config.destination.namespace);
+    const snapshots = object.missing
+      ? []
+      : requireHistory(object.value, this.config.destination.namespace, this.envelope);
     const existing = snapshots.find((snapshot) => snapshot.snapshot === pointer.snapshot);
     if (existing) {
       if (!samePointer(existing, pointer)) throw new Error("Remote history rebound an immutable snapshot reference.");
@@ -401,7 +436,12 @@ function matchesExpected(head: RemoteHead | undefined, expected: ExpectedRemoteH
   return head?.revision === expected.revision;
 }
 
-function requirePointer(value: LatestPointer | undefined, message: string, expectedProfile: string) {
+function requirePointer(
+  value: LatestPointer | undefined,
+  message: string,
+  expectedProfile: string,
+  envelope: SnapshotEnvelope,
+) {
   if (
     !value ||
     value.version !== VERSION ||
@@ -419,15 +459,19 @@ function requirePointer(value: LatestPointer | undefined, message: string, expec
     throw new Error(message);
   }
   if (value.selection !== undefined) portableSnapshotSelection(value.selection);
-  return value;
+  return envelope.checkPointer(value);
 }
 
-function requireHistory(value: { version: number; snapshots: LatestPointer[] } | undefined, expectedProfile: string) {
+function requireHistory(
+  value: { version: number; snapshots: LatestPointer[] } | undefined,
+  expectedProfile: string,
+  envelope: SnapshotEnvelope,
+) {
   if (!value || value.version !== VERSION || !Array.isArray(value.snapshots)) {
     throw new Error("Remote history is malformed.");
   }
   const pointers = value.snapshots.map((pointer) =>
-    requirePointer(pointer, "Remote history entry is malformed.", expectedProfile),
+    requirePointer(pointer, "Remote history entry is malformed.", expectedProfile, envelope),
   );
   const references = new Set<string>();
   for (const pointer of pointers) {

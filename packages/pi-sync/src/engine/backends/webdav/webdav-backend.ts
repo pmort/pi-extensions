@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import type { SnapshotEncryptionProvider } from "../../crypto/snapshot-encryption.js";
 import { decodeSnapshot } from "../../snapshot/snapshot-codec.js";
 import { assertSnapshotFilePayload } from "../../snapshot/snapshot-payload.js";
 import type { Snapshot } from "../../snapshot/snapshot-types.js";
@@ -8,6 +9,7 @@ import { syncErrorGuidance } from "../../sync/sync-error-guidance.js";
 import { portableSnapshotSelection } from "../../sync/sync-policy.js";
 import type { LatestPointer, RemoteObject, ResolvedWebDavBackend } from "../backend-types.js";
 import { capturePublicationImage, encodeForPublication } from "../publication-encoding.js";
+import { SnapshotEnvelope } from "../snapshot-envelope.js";
 import { createLatestPointer, remoteHistoryEntry } from "../snapshot-pointer.js";
 import {
   type BackendDiagnostic,
@@ -32,12 +34,15 @@ export class WebDavSyncBackend implements SyncBackend {
   readonly destination: string;
   private conditionalVerified = false;
   private readonly checksums = new Map<string, string>();
+  private readonly envelope: SnapshotEnvelope;
 
   constructor(
     private readonly config: ResolvedWebDavBackend,
     private readonly postCommitTimeoutMs = POST_COMMIT_TIMEOUT_MS,
+    encryption?: SnapshotEncryptionProvider,
   ) {
     assertSafeDestination(config);
+    this.envelope = new SnapshotEnvelope(encryption);
     this.identity = webDavBackendIdentity(config);
     this.destination = webDavStorageLocation(config);
   }
@@ -51,27 +56,34 @@ export class WebDavSyncBackend implements SyncBackend {
   }
 
   async readHead(signal?: AbortSignal): Promise<RemoteHead | undefined> {
+    await this.envelope.load();
     const object = await new WebDavClient(this.config, signal).getJson<LatestPointer>(latestPath(this.config));
     throwIfAborted(signal);
     if (object.missing) return undefined;
-    const pointer = requirePointer(object.value, this.config.destination.namespace);
+    const pointer = requirePointer(object.value, this.config.destination.namespace, this.envelope);
     this.registerChecksum(pointer.snapshot, pointer.sha256);
     return remoteHead(pointer, this.identity, object.etag);
   }
 
   async readSnapshot(reference: string, signal?: AbortSignal, maxBytes?: number): Promise<Snapshot> {
     requireSnapshotReference(reference);
+    await this.envelope.load();
     const expectedChecksum = this.checksums.get(reference) ?? (await this.resolveChecksum(reference, signal));
     const object = await new WebDavClient(this.config, signal).getBuffer(
       snapshotPath(this.config, reference),
-      maxBytes,
+      this.envelope.downloadLimit(maxBytes),
     );
     throwIfAborted(signal);
     if (!object.value) throw new Error(`Snapshot not found: ${reference}`);
     if (!expectedChecksum || sha256(object.value) !== expectedChecksum) {
       throw new Error("Remote snapshot checksum mismatch.");
     }
-    const snapshot = await decodeSnapshot(object.value, { signal, maxOutputLength: maxBytes });
+    // Authenticate and decrypt before any parsing; the id and namespace are bound as associated data.
+    const encoded = this.envelope.open(object.value, {
+      namespace: this.config.destination.namespace,
+      snapshotId: reference,
+    });
+    const snapshot = await decodeSnapshot(encoded, { signal, maxOutputLength: maxBytes });
     if (snapshot.id !== reference || snapshot.profile !== this.config.destination.namespace) {
       throw new Error("Remote snapshot identity mismatch.");
     }
@@ -85,6 +97,7 @@ export class WebDavSyncBackend implements SyncBackend {
     options: PublishSnapshotOptions = {},
   ): Promise<PublishSnapshotResult> {
     throwIfAborted(options.signal);
+    await this.envelope.load();
     const image = capturePublicationImage(snapshot);
     assertSnapshotIdentity(image, this.config.destination.namespace);
     if (options.validatePublication) await options.validatePublication();
@@ -95,24 +108,33 @@ export class WebDavSyncBackend implements SyncBackend {
       await client.ensureCollection(snapshotsPath(this.config));
     });
     throwIfAborted(options.signal);
-    const pointer = createLatestPointer(this.config.destination.namespace, image, sha256(encoded));
+    const context = { namespace: this.config.destination.namespace, snapshotId: image.id };
+    let stored = this.envelope.seal(encoded, context);
     const stagedPath = snapshotPath(this.config, image.id);
     if (options.validatePublication) await options.validatePublication();
     throwIfAborted(options.signal);
     try {
-      await client.putBuffer(stagedPath, encoded, "application/gzip", { ifAbsent: true });
+      await client.putBuffer(stagedPath, stored, this.envelope.contentType, { ifAbsent: true });
     } catch (error) {
       if (!(error instanceof WebDavPreconditionError)) throw error;
       const existing = await client.getBuffer(stagedPath);
-      if (!existing.value || sha256(existing.value) !== pointer.sha256) {
+      if (
+        !existing.value ||
+        (sha256(existing.value) !== sha256(stored) && !this.envelope.holds(existing.value, encoded, context))
+      ) {
         throw new SyncBackendConflictError(`Immutable snapshot id already exists with different content: ${image.id}`);
       }
+      // A retried encrypted publication has a fresh nonce; reference the object that is actually stored.
+      stored = existing.value;
     }
+    const pointer = this.envelope.sealPointer(
+      createLatestPointer(this.config.destination.namespace, image, sha256(stored)),
+    );
     const currentObject = await client.getJson<LatestPointer>(latestPath(this.config));
     throwIfAborted(options.signal);
     const currentPointer = currentObject.missing
       ? undefined
-      : requirePointer(currentObject.value, this.config.destination.namespace);
+      : requirePointer(currentObject.value, this.config.destination.namespace, this.envelope);
     const current = currentPointer && remoteHead(currentPointer, this.identity, currentObject.etag);
     if (!matchesExpected(current, expected)) {
       throw new SyncBackendConflictError("Remote changed while pushing. Run /sync pull first, then retry.", {
@@ -166,7 +188,7 @@ export class WebDavSyncBackend implements SyncBackend {
     }
     let verified: LatestPointer;
     try {
-      verified = requirePointer(verifiedObject.value, this.config.destination.namespace);
+      verified = requirePointer(verifiedObject.value, this.config.destination.namespace, this.envelope);
     } catch (error) {
       throw new SyncBackendPublicationOutcomeUnknownError(
         `Remote snapshot may be active, but publication verification was malformed: ${errorMessage(error)}`,
@@ -195,19 +217,21 @@ export class WebDavSyncBackend implements SyncBackend {
   }
 
   async listHistory(signal?: AbortSignal): Promise<RemoteHistoryEntry[]> {
+    await this.envelope.load();
     const object = await new WebDavClient(this.config, signal).getJson<{
       version: number;
       snapshots: LatestPointer[];
     }>(historyPath(this.config));
     throwIfAborted(signal);
     if (object.missing) return [];
-    const pointers = requireHistory(object.value, this.config.destination.namespace);
+    const pointers = requireHistory(object.value, this.config.destination.namespace, this.envelope);
     for (const pointer of pointers) this.registerChecksum(pointer.snapshot, pointer.sha256);
     return pointers.map(remoteHistoryEntry);
   }
 
   async repairActiveHistory(expected: RemoteHead, options: HistoryRepairOptions): Promise<boolean> {
     const { signal, validateOwner, validateSettings, onCommit } = options;
+    await this.envelope.load();
     const client = new WebDavClient(this.config, signal);
     const validate = () => {
       throwIfAborted(signal);
@@ -218,7 +242,7 @@ export class WebDavSyncBackend implements SyncBackend {
       const object = await client.getJson<LatestPointer>(latestPath(this.config));
       validate();
       if (!object.missing) {
-        const pointer = requirePointer(object.value, this.config.destination.namespace);
+        const pointer = requirePointer(object.value, this.config.destination.namespace, this.envelope);
         if (remoteHead(pointer, this.identity, object.etag).revision === expected.revision) return pointer;
       }
       throw new SyncBackendConflictError("The active WebDAV snapshot changed. Reopen History before repairing it.");
@@ -265,7 +289,9 @@ export class WebDavSyncBackend implements SyncBackend {
   }
 
   async diagnose(signal?: AbortSignal): Promise<BackendDiagnostic[]> {
+    await this.envelope.load();
     const diagnostics: BackendDiagnostic[] = [
+      ...this.envelope.diagnostics(),
       {
         key: "webdav-url",
         level: "info",
@@ -395,7 +421,11 @@ export class WebDavSyncBackend implements SyncBackend {
   private async readHeadAfterCommit(client: WebDavClient) {
     const object = await client.getJson<LatestPointer>(latestPath(this.config));
     if (object.missing) return undefined;
-    return remoteHead(requirePointer(object.value, this.config.destination.namespace), this.identity, object.etag);
+    return remoteHead(
+      requirePointer(object.value, this.config.destination.namespace, this.envelope),
+      this.identity,
+      object.etag,
+    );
   }
 
   private async reconcileActiveHistory(signal?: AbortSignal) {
@@ -403,7 +433,7 @@ export class WebDavSyncBackend implements SyncBackend {
     const object = await client.getJson<LatestPointer>(latestPath(this.config));
     throwIfAborted(signal);
     if (object.missing) return "webdav history: no active snapshot";
-    const pointer = requirePointer(object.value, this.config.destination.namespace);
+    const pointer = requirePointer(object.value, this.config.destination.namespace, this.envelope);
     this.registerChecksum(pointer.snapshot, pointer.sha256);
     const repaired = await this.ensureHistoryPointer(client, pointer);
     return repaired
@@ -420,7 +450,9 @@ export class WebDavSyncBackend implements SyncBackend {
 
   private async prepareHistoryUpdate(client: WebDavClient, pointer: LatestPointer, keepRecent = false) {
     const object = await client.getJson<{ version: number; snapshots: LatestPointer[] }>(historyPath(this.config));
-    const snapshots = object.missing ? [] : requireHistory(object.value, this.config.destination.namespace);
+    const snapshots = object.missing
+      ? []
+      : requireHistory(object.value, this.config.destination.namespace, this.envelope);
     const existing = snapshots.find((entry) => entry.snapshot === pointer.snapshot);
     if (existing) {
       if (!samePointer(existing, pointer)) {
@@ -530,7 +562,7 @@ function strongEtag(value: string | undefined) {
   return value && !value.startsWith("W/") && /^"[^"\r\n]+"$/u.test(value) ? value : undefined;
 }
 
-function requirePointer(value: LatestPointer | undefined, expectedProfile: string) {
+function requirePointer(value: LatestPointer | undefined, expectedProfile: string, envelope: SnapshotEnvelope) {
   if (
     !value ||
     value.version !== VERSION ||
@@ -544,14 +576,18 @@ function requirePointer(value: LatestPointer | undefined, expectedProfile: strin
     throw new Error("Remote latest pointer is malformed.");
   }
   if (value.selection !== undefined) portableSnapshotSelection(value.selection);
-  return value;
+  return envelope.checkPointer(value);
 }
 
-function requireHistory(value: { version: number; snapshots: LatestPointer[] } | undefined, expectedProfile: string) {
+function requireHistory(
+  value: { version: number; snapshots: LatestPointer[] } | undefined,
+  expectedProfile: string,
+  envelope: SnapshotEnvelope,
+) {
   if (!value || value.version !== VERSION || !Array.isArray(value.snapshots)) {
     throw new Error("Remote history is malformed.");
   }
-  const pointers = value.snapshots.map((item) => requirePointer(item, expectedProfile));
+  const pointers = value.snapshots.map((item) => requirePointer(item, expectedProfile, envelope));
   if (new Set(pointers.map((item) => item.snapshot)).size !== pointers.length) {
     throw new Error("Remote history contains duplicate snapshot references.");
   }
